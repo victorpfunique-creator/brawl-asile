@@ -1,18 +1,19 @@
-// Serveur Brawl Asile : sert la page, relaie les salons en direct et garde le forum.
+// Serveur Brawl Asile : sert la page, relaie les salons en direct et garde le chat.
 const http = require('http'), fs = require('fs'), path = require('path');
 const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3000;
-const DATA = path.join(__dirname, 'data.json');
+const CHAT_FILE = path.join(__dirname, 'chat.json');
 
-let ideas = {};
-try { ideas = JSON.parse(fs.readFileSync(DATA, 'utf8')); } catch (e) {}
+// Chat : les 100 derniers messages sont gardés (et sauvegardés toutes les 10 s).
+let chat = [];
+try { chat = JSON.parse(fs.readFileSync(CHAT_FILE, 'utf8')); } catch (e) {}
 let dirty = false;
-setInterval(() => { if (dirty) { dirty = false; fs.writeFile(DATA, JSON.stringify(ideas), () => {}); } }, 10000);
+setInterval(() => { if (dirty) { dirty = false; fs.writeFile(CHAT_FILE, JSON.stringify(chat), () => {}); } }, 10000);
 
 const page = () => fs.readFileSync(path.join(__dirname, 'index.html'));
 const srv = http.createServer((q, r) => {
   if (q.url === '/healthz') { r.writeHead(200); return r.end('ok'); }
-  r.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  r.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
   r.end(page());
 });
 const wss = new WebSocketServer({ server: srv, maxPayload: 8192 });
@@ -21,6 +22,7 @@ const rooms = new Map(); // nom du salon -> Map(socket -> présence)
 const rnd = () => Math.random().toString(36).slice(2, 10);
 const out = (ws, o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
 const okName = n => /^[a-z0-9~-]{2,20}$/.test(n);
+const clean = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
 
 function peers(n) {
   const r = rooms.get(n); if (!r) return;
@@ -32,15 +34,11 @@ function leave(ws, n) {
   r.delete(ws); ws.rs.delete(n);
   if (!r.size) rooms.delete(n); else peers(n);
 }
-function ideasMsg() {
-  const top = Object.values(ideas).flatMap(d => d.items).sort((a, b) => b.t - a.t).slice(0, 40);
-  return { t: 'ideas', docs: [{ id: 'all', items: top }] };
-}
 
 wss.on('connection', ws => {
-  ws.id = rnd(); ws.cid = ws.id; ws.rs = new Set(); ws.count = 0; ws.lastIdea = 0;
+  ws.id = rnd(); ws.cid = ws.id; ws.rs = new Set(); ws.count = 0; ws.lastChat = 0; ws.lastTxt = '';
   out(ws, { t: 'id', id: ws.id });
-  out(ws, ideasMsg());
+  out(ws, { t: 'chat', items: chat.slice(-50) });
   const iv = setInterval(() => { ws.count = 0; }, 1000);
 
   ws.on('message', buf => {
@@ -63,15 +61,14 @@ wss.on('connection', ws => {
       const msg = { t: 'msg', room: n, topic: String(m.topic).slice(0, 12), data: m.data, peer: ws.id };
       for (const w of rooms.get(n).keys()) out(w, msg);
     }
-    else if (m.t === 'ideas' && m.item && Date.now() - ws.lastIdea > 3000) {
-      ws.lastIdea = Date.now();
-      const x = String(m.item.x || '').slice(0, 100).trim(); if (!x) return;
-      const d = ideas[ws.cid] || (ideas[ws.cid] = { items: [] });
-      d.items.unshift({ n: String(m.item.n || '?').slice(0, 12), t: Date.now(), x });
-      d.items = d.items.slice(0, 10);
-      const ids = Object.keys(ideas); if (ids.length > 500) delete ideas[ids[0]];
+    else if (m.t === 'chat') {
+      const now = Date.now(), x = clean(m.x, 200);
+      if (!x || now - ws.lastChat < 800 || x === ws.lastTxt) return; // 1 message / 0,8 s, pas de doublon
+      ws.lastChat = now; ws.lastTxt = x;
+      const item = { n: clean(m.n, 16) || '?', x, c: /^#[0-9a-f]{6}$/i.test(m.c) ? m.c : '#ffffff', t: now };
+      chat.push(item); if (chat.length > 100) chat = chat.slice(-100);
       dirty = true;
-      wss.clients.forEach(w => out(w, ideasMsg()));
+      wss.clients.forEach(w => out(w, { t: 'chat', add: item }));
     }
   });
   ws.on('close', () => { clearInterval(iv); for (const n of [...ws.rs]) leave(ws, n); });
